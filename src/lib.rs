@@ -7,7 +7,6 @@ pub use timecode_frames::TimecodeFrames;
 pub use frame_rate::FrameRate;
 
 use frame_rate::Ratio;
-use num_traits::cast::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use std::str::FromStr;
@@ -34,24 +33,12 @@ impl Timecode {
 
 impl From<(u32, FrameRate)> for Timecode {
   fn from((number_of_frames, frame_rate): (u32, FrameRate)) -> Self {
-    let fps: f32 = {
-      let computational_frame_rate = match frame_rate {
-        FrameRate::_23_97 => FrameRate::_24_00,
-        FrameRate::_24_97 => FrameRate::_25_00,
-        _ => frame_rate,
-      };
-
-      let frame_rate: Ratio<u32> = computational_frame_rate.into();
-      frame_rate.to_f32().unwrap_or_default()
-    };
-
-    let hours = number_of_frames / (60 * 60 * fps as u32);
-    let minutes = number_of_frames / (60 * fps as u32) - hours * 60;
-    let seconds = (number_of_frames / fps as u32) - minutes * 60 - hours * 60 * 60;
-    let number_of_frames = number_of_frames
-      - seconds * (fps as u32)
-      - minutes * 60 * (fps as u32)
-      - hours * 60 * 60 * (fps as u32);
+    let fps = Ratio::<u32>::from(frame_rate).round().to_integer();
+    let total_seconds = number_of_frames / fps;
+    let hours = total_seconds / 3600;
+    let minutes = total_seconds / 60 % 60;
+    let seconds = total_seconds % 60;
+    let number_of_frames = number_of_frames % fps;
 
     let fraction = Fraction::Frames(TimecodeFrames::new(
       frame_rate,
@@ -207,7 +194,8 @@ impl Display for Timecode {
 
 impl From<&Timecode> for f64 {
   fn from(timecode: &Timecode) -> Self {
-    (timecode.hours as f64) * 3600.0 + (timecode.minutes as f64) * 60.0 + (timecode.seconds as f64)
+    let duration = Ratio::<u64>::from(timecode);
+    *duration.numer() as f64 / *duration.denom() as f64
   }
 }
 
@@ -219,32 +207,33 @@ impl From<&Timecode> for Duration {
 
 impl From<&Timecode> for Ratio<u64> {
   fn from(timecode: &Timecode) -> Self {
-    let fraction_duration = match timecode.fraction() {
-      Fraction::Frames(timecode_frames) => {
-        let computational_frame_rate = match timecode_frames.frame_rate() {
-          FrameRate::_23_97 => FrameRate::_24_00,
-          FrameRate::_24_97 => FrameRate::_25_00,
-          frame_rate => frame_rate,
-        };
-
-        let frame_rate = Ratio::from(computational_frame_rate);
-
-        let frame_duration = Ratio::new(*frame_rate.denom() as u64, *frame_rate.numer() as u64);
-
-        frame_duration * timecode_frames.number_of_frames() as u64
+    let minutes = u64::from(timecode.hours()) * 60 + u64::from(timecode.minutes());
+    let seconds = minutes * 60 + u64::from(timecode.seconds());
+    match timecode.fraction() {
+      Fraction::Frames(frames) => {
+        // Count labels at the nominal rate, then convert frames at the actual rate.
+        let rate = Ratio::<u32>::from(frames.frame_rate());
+        let nominal = u64::from(rate.round().to_integer());
+        let mut count = seconds * nominal + u64::from(frames.number_of_frames());
+        if frames.drop_frame() {
+          let skipped = match frames.frame_rate() {
+            FrameRate::_29_97 => 2,
+            FrameRate::_59_94 => 4,
+            _ => 0,
+          };
+          count -= skipped * (minutes - minutes / 10);
+        }
+        Ratio::new(count * u64::from(*rate.denom()), u64::from(*rate.numer()))
       }
-      Fraction::MilliSeconds(milli_seconds) => Ratio::new(*milli_seconds as u64, 1000),
-    };
-
-    Ratio::from_integer(
-      (timecode.hours() as u64 * 60 + timecode.minutes() as u64) * 60 + timecode.seconds() as u64,
-    ) + fraction_duration
+      Fraction::MilliSeconds(ms) => Ratio::new(seconds * 1000 + u64::from(*ms), 1000),
+    }
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use num_traits::cast::ToPrimitive;
 
   #[test]
   fn timecode_from_frame() {
@@ -384,6 +373,51 @@ mod tests {
     let timecode = Timecode::from(Duration::from_millis((2 * 60 + 5) * 1000 + 66));
     let duration: Ratio<u64> = (&timecode).into();
     assert_eq!(duration, Ratio::new((2 * 60 + 5) * 1000 + 66, 1000));
+  }
+
+  #[test]
+  fn fractional_rate_durations() {
+    for (rate, nominal) in [
+      (FrameRate::_23_97, 24),
+      (FrameRate::_24_97, 25),
+      (FrameRate::_29_97, 30),
+      (FrameRate::_59_94, 60),
+    ] {
+      for count in [1, nominal - 1, nominal, nominal * 3600 + 1] {
+        let tc = Timecode::from((count, rate));
+        let expected = Ratio::new(u64::from(count) * 1001, u64::from(nominal) * 1000);
+        assert_eq!(Ratio::from(&tc), expected);
+        assert_eq!(
+          Duration::from(&tc),
+          Duration::from_secs_f64(expected.to_f64().unwrap())
+        );
+      }
+      let tc = Timecode::from((nominal, rate));
+      assert_eq!(tc.to_string(), "00:00:01:00");
+      assert_eq!(Duration::from(&tc), Duration::from_millis(1001));
+    }
+  }
+
+  #[test]
+  fn drop_frame_duration_skips_labels_except_every_tenth_minute() {
+    for (rate, skip) in [(FrameRate::_29_97, 2), (FrameRate::_59_94, 4)] {
+      let frames = |n| Fraction::Frames(TimecodeFrames::new(rate, n, true, false));
+      let first_minute = Timecode::new(0, 1, 0, frames(skip));
+      assert_eq!(Duration::from(&first_minute), Duration::from_millis(60_060));
+      let tenth_minute = Timecode::new(0, 10, 0, frames(0));
+      assert_eq!(
+        Duration::from(&tenth_minute),
+        Duration::from_micros(599_999_400)
+      );
+    }
+  }
+
+  #[test]
+  fn duration_preserves_subseconds() {
+    let duration = Duration::from_millis(125_066);
+    assert_eq!(Duration::from(&Timecode::from(duration)), duration);
+    let tc = Timecode::from((234, FrameRate::_25_00));
+    assert_eq!(Duration::from(&tc), Duration::from_millis(9360));
   }
 
   #[test]
